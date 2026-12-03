@@ -1890,7 +1890,7 @@ def html_table(header, rows, row_cls=None, first_left=True):
     for i, r in enumerate(rows):
         cls = f' class="{row_cls[i]}"' if row_cls and row_cls[i] else ""
         body += f"<tr{cls}>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>"
-    return f'<div class="htw"><table class="ht rep">{"<tr>" + h + "</tr>"}{body}</table></div>'
+    return f'<div class="htw repw"><table class="ht rep">{"<tr>" + h + "</tr>"}{body}</table></div>'
 
 
 def won(x):
@@ -1910,6 +1910,9 @@ def pct0(x, color=False):
 
 REP_CSS = """
 <style>
+.repw{display:inline-block;max-width:100%;vertical-align:top}
+table.rep{width:auto}
+table.rep td,table.rep th{padding:6px 12px}
 table.rep td:first-child{font-weight:600}
 table.rep th{background:#1f3b63;color:#fff;text-align:center}
 table.rep tr.sum td{font-weight:800;background:rgba(127,127,127,.10)}
@@ -2079,12 +2082,6 @@ with tab_report:
             ["성장률(YoY)"] + [pct0(a_cum / p_cum - 1) if p_cum else "-"]
             + [pct0(act_m[mm] / prior_val(mm) - 1) if prior_val(mm) and mm != m else "-" for mm in mlist]]
     cls = ["", "hl", "", "", ""]
-    if grp_m:
-        g_cum = sum(grp_m.get(mm, 0) for mm in mlist)
-        rows.append(["목표(상품군 합계)", "-"] + [mil(grp_m.get(mm)) for mm in mlist])
-        rows.append(["달성률(상품군 기준)", "-"] + [pct0(act_m[mm] / grp_m[mm], True) if grp_m.get(mm) else "-"
-                                              for mm in mlist])
-        cls += ["", ""]
     st.markdown(html_table(hdr, rows, cls), unsafe_allow_html=True)
 
     # ── 3. 품목별 매출 추이 및 비중
@@ -2384,10 +2381,20 @@ def build_report_pdf(items, title):
                 line.append(cell(v, size, (cls and cls[i] in ("sum", "hl")) or (hl_col is not None and j == hl_col),
                                  0 if j == 0 or not num_like(v) else 2, col))
             data.append(line)
-        fw = first_w or min(42 * mm, W * 0.22)
-        other = (W - fw) / max(n - 1, 1)
-        widths = [fw] + [other] * (n - 1)
-        tb = Table(data, colWidths=widths, repeatRows=1)
+        # 열 너비 = 내용 길이에 맞춤 (긴 글은 최대 70mm에서 줄바꿈), 전체가 페이지보다 넓으면 비율로 줄임
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+
+        def plain(v):
+            return re.sub(r"<[^>]+>", "", str(v))
+        widths = []
+        for j in range(n):
+            texts = [plain(header[j])] + [plain(r[j]) for r in rows if j < len(r)]
+            wmax = max(stringWidth(t, fb, size) for t in texts) if texts else 10
+            widths.append(min(max(wmax + 8, 12 * mm if j else 18 * mm), 70 * mm))
+        if sum(widths) > W:
+            k = W / sum(widths)
+            widths = [w_ * k for w_ in widths]
+        tb = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
         st_ = [("BACKGROUND", (0, 0), (-1, 0), NAVY), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#c8cfd8")),
                ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
@@ -2403,32 +2410,52 @@ def build_report_pdf(items, title):
         return tb
 
     story = [Paragraph(title, TITLE)]
-    held = []  # 제목·소제목은 바로 다음 내용과 같은 쪽에 붙임
+    H.keepWithNext = 1
+    SUB.keepWithNext = 1
+    SUB_SPLIT = ParagraphStyle("s2", parent=SUB, keepWithNext=0)
+    row, pending_sub = [], None  # 작은 표는 가로로 나란히 배치
 
-    def put(flow, keep=True):
-        nonlocal held
-        if held and keep:
-            story.append(KeepTogether(held + [flow]))
+    def flush_row():
+        if not row:
+            return
+        if len(row) == 1:
+            story.extend(row[0][0])
         else:
-            story.extend(held)
-            story.append(flow)
-        held = []
+            outer = Table([[blk for blk, _ in row]], colWidths=[w_ + 6 * mm for _, w_ in row], hAlign="LEFT")
+            outer.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                       ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                                       ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+            story.append(outer)
+        story.append(Spacer(1, 5))
+        row.clear()
 
     for it in items:
         kind = it[0]
         if kind == "h":
-            held.append(Paragraph(it[1], H))
+            flush_row()
+            story.append(Paragraph(it[1], H))
         elif kind == "sub":
-            held.append(Paragraph(it[1], SUB))
+            pending_sub = Paragraph(it[1], SUB)
         elif kind == "text":
-            put(Paragraph(it[1].replace("&", "&amp;").replace("<", "&lt;"), TX))
+            flush_row()
+            story.append(Paragraph(it[1].replace("&", "&amp;").replace("<", "&lt;"), TX))
         elif kind == "table":
             header, rows, cls = it[1], it[2], it[3]
             size = 7.5 if len(header) <= 14 else 6.3
-            tb = make_table(header, rows, cls, size=size, first_w=30 * mm if len(header) > 14 else None)
-            put(tb, keep=len(rows) < 30)
-            story.append(Spacer(1, 4))
+            tb = make_table(header, rows, cls, size=size)
+            tw = sum(tb._colWidths)
+            blk = [x for x in (pending_sub, tb) if x is not None]
+            pending_sub = None
+            if len(rows) < 30 and tw < W * 0.6:
+                if row and sum(w_ + 6 * mm for _, w_ in row) + tw > W:
+                    flush_row()
+                row.append((blk, tw))
+            else:
+                flush_row()
+                story.extend(blk)
+                story.append(Spacer(1, 5))
         elif kind == "df":
+            flush_row()
             ttl, df, opt = it[1], it[2], it[3]
             d = df.copy()
             header = list(d.columns)
@@ -2439,15 +2466,16 @@ def build_report_pdf(items, title):
             days_col = header.index(opt["days_col"]) if opt.get("days_col") in header else None
             hl_col = header.index(opt["hl_col"]) if opt.get("hl_col") in header else None
             size = 7 if len(header) <= 14 else 6
-            tb = make_table(header, rows, None, size=size, first_w=48 * mm, neg_red=opt.get("neg_red", False),
+            tb = make_table(header, rows, None, size=size, neg_red=opt.get("neg_red", False),
                             days_col=days_col, hl_col=hl_col)
-            held.append(Paragraph(ttl, SUB))
-            put(tb, keep=False)
+            story.append(Paragraph(ttl, SUB_SPLIT))  # 긴 표는 쪽을 넘겨 이어지게 (빈 쪽 방지)
+            story.append(tb)
             story.append(Spacer(1, 6))
         elif kind == "chart":
+            flush_row()
             png = _chart_png(it[1], fpath)
-            put(Image(io.BytesIO(png), width=W, height=W * 4.6 / 13))
-    story.extend(held)
+            story.append(Image(io.BytesIO(png), width=W, height=W * 4.6 / 13))
+    flush_row()
     buf = io.BytesIO()
 
     def footer(canv, doc):
