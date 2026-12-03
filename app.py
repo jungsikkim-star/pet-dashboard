@@ -1875,8 +1875,16 @@ with tab_set:
 # ─────────────────────────────────────────────
 # 0. 일일 보고 (메일 보고 1~5번 구성 그대로)
 # ─────────────────────────────────────────────
+REP_ITEMS = []  # PDF용: 화면에 그린 순서대로 (종류, 내용…) 기록
+
+
+def rep(kind, *args):
+    REP_ITEMS.append((kind,) + args)
+
+
 def html_table(header, rows, row_cls=None, first_left=True):
-    """header: [str], rows: [[str]] → 보고서 스타일 표 HTML"""
+    """header: [str], rows: [[str]] → 보고서 스타일 표 HTML (PDF용으로도 기록)"""
+    rep("table", list(header), [list(map(str, r)) for r in rows], list(row_cls) if row_cls else None)
     h = "".join(f"<th>{c}</th>" for c in header)
     body = ""
     for i, r in enumerate(rows):
@@ -1942,6 +1950,8 @@ with tab_report:
 
     # ── 1. 금일 실적 요약
     st.markdown('<div class="sec">1. 금일 실적 요약</div>', unsafe_allow_html=True)
+    pdf_slot = st.container()
+    rep("h", "1. 금일 실적 요약")
     po = rb[rb["발주일"].notna() & (rb["발주일"] <= base_ts)]
     po_dates = sorted(po["발주일"].dt.normalize().unique(), reverse=True)[:10]
     last_po = None
@@ -1966,13 +1976,25 @@ with tab_report:
     gsum = sum(grp_target.values()) if grp_target else 0
     k4.metric(f"{m}월 목표 (상품군 합계)", f"{gsum / 1e6:,.0f}백만원" if gsum else "-",
               f"달성률 {month_rows['금액(원)'].sum() / gsum * 100:.0f}%" if gsum else None, delta_color="off")
+    rep("text", f"- 금일 총 수주액 ({last_po:%m/%d} 발주): {today_po['금액(원)'].sum():,.0f}원" if last_po is not None
+        else "- 금일 총 수주액: -")
+    rep("text", f"- {m}월 누적 매출: {month_rows['금액(원)'].sum() / 1e6:,.0f}백만원 "
+                f"(기준일까지 납품 {month_rows.loc[month_rows['날짜'] <= base_ts, '금액(원)'].sum() / 1e6:,.0f}백만원)")
+    if rep_tgt:
+        rep("text", f"- {m}월 목표(요약 시트) {rep_tgt / 1e6:,.0f}백만원 · 달성률 "
+                    f"{month_rows['금액(원)'].sum() / rep_tgt * 100:.0f}%"
+                    + (f" / 상품군 목표 {gsum / 1e6:,.0f}백만원 · 달성률 {month_rows['금액(원)'].sum() / gsum * 100:.0f}%"
+                       if gsum else ""))
     note = report_xl.get("note")
+    if note:
+        rep("text", f"- 특이사항: {note}")
     if note:
         st.markdown(f'<div class="note"><b>특이사항</b> · {note}</div>', unsafe_allow_html=True)
 
     c1, c2 = st.columns([2, 3])
     with c1:
         st.markdown("**금일 수주 내역** (단위: 원)")
+        rep("sub", "금일 수주 내역 (단위: 원)")
         if len(today_po):
             tp = today_po.assign(라벨=today_po.apply(po_label, axis=1))
             g = (tp.groupby(["구분", "라벨"]).agg(금액=("금액(원)", "sum"), 납기=("날짜", "max")).reset_index())
@@ -1992,6 +2014,7 @@ with tab_report:
         wp = st.selectbox("주차별 매출 현황 (단위: 백만원)", months_opt, index=0,
                           format_func=lambda p: f"{p.year}년 {p.month}월", key="rep_week_month")
         wd = rb[rb["ym"] == wp]
+        rep("sub", f"{wp.month}월 주차별 매출 현황 (단위: 백만원)")
         weeks = sorted(wd["주차"].dropna().unique(), key=lambda w: int(re.sub(r"\D", "", str(w)) or 0))
         hdr = ["구분"] + [str(w) for w in weeks] + ["합계"]
         tot = [wd.loc[wd["주차"] == w, "금액(원)"].sum() for w in weeks]
@@ -2017,6 +2040,7 @@ with tab_report:
             st.caption("이번 달은 납품 예정 수주까지 포함한 숫자입니다.")
 
     # ── 2. 매출 목표 및 달성 현황
+    rep("h", "2. 매출 목표 및 달성 현황 (단위: 백만원)")
     st.markdown('<div class="sec">2. 매출 목표 및 달성 현황</div><div class="cap">단위: 백만원 · 목표는 요약 시트 목표매출 행, '
                 '실적은 RAW_매입 합계</div>', unsafe_allow_html=True)
     act_m = {mm: rb.loc[rb["ym"] == pd.Period(year=y, month=mm, freq="M"), "금액(원)"].sum() for mm in range(1, m + 1)}
@@ -2056,6 +2080,7 @@ with tab_report:
     st.markdown(html_table(hdr, rows, cls), unsafe_allow_html=True)
 
     # ── 3. 품목별 매출 추이 및 비중
+    rep("h", "3. 품목별 매출 추이 및 품목 비중 (단위: 백만원)")
     st.markdown('<div class="sec">3. 품목별 매출 추이</div><div class="cap">단위: 백만원 · '
                 'C/N = 두부 쿠팡/네이버(마이티펫)</div>', unsafe_allow_html=True)
     trend = rb[rb["ym"] <= cur_p]
@@ -2084,6 +2109,9 @@ with tab_report:
                       uniformtext_mode="hide", legend=dict(orientation="h", y=-0.12),
                       yaxis=dict(showgrid=False, showticklabels=False))
     st.plotly_chart(fig, use_container_width=True)
+    rep("chart", {"x": xs, "series": [(c, col, (pv[c].values if c in pv.columns else np.zeros(len(xs))))
+                                      for c, col in cats], "total": total,
+                  "cn": {x: (tofu_c.get(p, 0), tofu_n.get(p, 0)) for x, p in zip(xs, pv.index) if tofu_n.get(p, 0) >= 1}})
 
     yr = rb[(rb["ym"].dt.year == y) & (rb["ym"] <= cur_p)]
     hdr = ["구분", f"{y % 100}년 누적", "%"]
@@ -2107,6 +2135,7 @@ with tab_report:
 
     # ── 4. 품목 유형별 수주 내역 (상세)
     st.markdown(f'<div class="sec">4. 품목 유형별 수주 내역 (상세) · {m}월</div>', unsafe_allow_html=True)
+    rep("h", f"4. 품목 유형별 수주 내역 (상세) · {m}월")
     cm = rb[rb["ym"] == cur_p]
     wks = sorted(cm["주차"].dropna().unique(), key=lambda w: int(re.sub(r"\D", "", str(w)) or 0))
 
@@ -2124,8 +2153,10 @@ with tab_report:
     cA, cB, cC = st.columns(3)
     with cA:
         st.markdown(f"**{blocks[0][0]}**")
+        rep("sub", blocks[0][0])
         st.markdown(wk_table(blocks[0][1]), unsafe_allow_html=True)
         st.markdown("**2) 반려견 기저귀**")
+        rep("sub", "2) 반려견 기저귀")
         rows, cls = [], []
         for w in wks:
             for i, b in enumerate([b for b in ("탐사", "코멧", "마이티펫", "기타") if b in dia["브랜드"].unique()]):
@@ -2139,17 +2170,21 @@ with tab_report:
     with cB:
         for t, d in blocks[1:3]:
             st.markdown(f"**{t}**")
+            rep("sub", t)
             st.markdown(wk_table(d), unsafe_allow_html=True)
     with cC:
         st.markdown(f"**{blocks[3][0]}**")
+        rep("sub", blocks[3][0])
         st.markdown(wk_table(blocks[3][1]), unsafe_allow_html=True)
         others = cm[cm["유형"].isin(["필터", "트리"])]
         if others["금액(원)"].sum() > 0:
             st.markdown("**기타 (필터·트리)**")
+            rep("sub", "기타 (필터·트리)")
             st.markdown(wk_table(others), unsafe_allow_html=True)
 
     # ── 5. 출고 및 재고 관련 현황
     st.markdown('<div class="sec">5. 출고 및 재고 관련 현황</div>', unsafe_allow_html=True)
+    rep("h", "5. 출고 및 재고 관련 현황")
 
     def red_neg(v):
         return "color:#e05a47;font-weight:600" if isinstance(v, (int, float, np.number)) and pd.notna(v) and v < 0 else ""
@@ -2162,6 +2197,7 @@ with tab_report:
             num = [c for c in wo.columns if c not in ("품명", "유형")]
             wo2 = wo.copy()
             wo2 = wo2.loc[:, ["품명", "유형"] + [c for c in num if c == "합계" or wo2[c].fillna(0).sum() > 0]]
+            rep("df", f"1) {report_xl.get('wk_title') or f'{m}월 출고 data'}", wo2, {"hl_col": "합계"})
             st.dataframe(wo2.style.format({c: "{:,.0f}" for c in wo2.columns if c not in ("품명", "유형")}, na_rep="-")
                          .map(lambda v: "background-color:rgba(255,214,102,.25);font-weight:700", subset=["합계"]
                               if "합계" in wo2.columns else None),
@@ -2179,6 +2215,7 @@ with tab_report:
                 if pd.isna(v):
                     return ""
                 return "color:#e05a47;font-weight:700" if v <= 10 else ("color:#d4a017;font-weight:600" if v <= 14 else "")
+            rep("df", "2) 쿠팡 SKU별 잔여 매입재고 및 출고 가능일", cs, {"days_col": "출고가능일수"})
             st.dataframe(cs.style.format({"매입재고(a)": "{:,.0f}", "일평균(b)": "{:,.0f}", "출고가능일수": "{:,.0f}"},
                                          na_rep="-").map(days_color, subset=["출고가능일수"]),
                          hide_index=True, use_container_width=True, height=min(36 * (len(cs) + 1), 720))
@@ -2191,6 +2228,7 @@ with tab_report:
         filled = [c for c in datecols if act[c].notna().any()]
         show = act[["품명", "유형"] + filled].copy()
         show = show[show[filled].notna().any(axis=1)] if filled else show
+        rep("df", "3) 실 잉여 보유 재고 (빨강 = 부족)", show, {"neg_red": True})
         st.dataframe(show.style.format({c: "{:,.0f}" for c in filled}, na_rep="").map(red_neg, subset=filled),
                      hide_index=True, use_container_width=True, height=min(36 * (len(show) + 1), 760))
     else:
@@ -2211,6 +2249,226 @@ with tab_report:
                                         (v.strftime("%m/%d") if hasattr(v, "strftime") else str(v))))
         rows = show.values.tolist()
         cls = ["" if f else "subr2" for f in sc["_첫줄"].values]
+        rep("sub", "4) 원료 및 상품 재고 현황 (입고 스케줄)" + (f" · {report_xl['sched_upd']}" if report_xl.get("sched_upd") else ""))
         st.markdown(html_table(list(show.columns), rows, cls), unsafe_allow_html=True)
     else:
         st.caption("입고스케줄 시트를 찾지 못했습니다.")
+
+
+# ─────────────────────────────────────────────
+# 일일 보고 → PDF
+# ─────────────────────────────────────────────
+FONT_CANDIDATES = [  # (일반, 굵게) — Streamlit Cloud는 packages.txt 의 fonts-nanum 으로 설치됨
+    ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"),
+    ("/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf", "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf"),
+    ("C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/malgunbd.ttf"),
+]
+
+
+def _pdf_fonts():
+    import os
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    for reg, bold in FONT_CANDIDATES:
+        if os.path.exists(reg):
+            try:
+                pdfmetrics.registerFont(TTFont("KR", reg))
+                pdfmetrics.registerFont(TTFont("KRB", bold if os.path.exists(bold) else reg))
+                return "KR", "KRB", reg
+            except Exception:  # noqa: BLE001
+                continue
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    pdfmetrics.registerFont(UnicodeCIDFont("HYGothic-Medium"))
+    return "HYGothic-Medium", "HYGothic-Medium", None
+
+
+def _chart_png(c, font_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager
+    fam = None
+    for pth in ([font_path] if font_path else []) + ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]:
+        try:
+            font_manager.fontManager.addfont(pth)
+            fam = font_manager.FontProperties(fname=pth).get_name()
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if fam:
+        plt.rcParams["font.family"] = fam
+    plt.rcParams["axes.unicode_minus"] = False
+    xs = c["x"]
+    fig, ax = plt.subplots(figsize=(13, 4.6), dpi=150)
+    bottom = np.zeros(len(xs))
+    for name, col, vals in c["series"]:
+        vals = np.asarray(vals, dtype=float)
+        ax.bar(xs, vals, bottom=bottom, color=col, label=name, width=0.6)
+        for i, v in enumerate(vals):
+            if v >= 12:
+                ax.text(i, bottom[i] + v / 2, f"{v:,.0f}", ha="center", va="center", fontsize=7, color="white")
+        bottom += vals
+    ax.plot(xs, c["total"], color="#ffc000", marker="s", linewidth=2.2, label="총합계")
+    for i, v in enumerate(c["total"]):
+        ax.text(i, v + max(c["total"]) * 0.03, f"{v:,.0f}", ha="center", fontsize=8, fontweight="bold")
+    for i, x in enumerate(xs):
+        if x in c["cn"]:
+            cv, nv = c["cn"][x]
+            ax.text(i + 0.33, bottom[i] * 0.55, f"C {cv:,.0f}\nN {nv:,.0f}", fontsize=6.5, color="#ed7d31")
+    ax.set_yticks([])
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.tick_params(axis="x", labelsize=7.5)
+    ax.set_ylim(0, max(c["total"]) * 1.15 if len(c["total"]) else 1)
+    ax.legend(ncol=5, loc="upper center", bbox_to_anchor=(0.5, -0.1), frameon=False, fontsize=8)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def build_report_pdf(items, title):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table,
+                                    TableStyle)
+    f, fb, fpath = _pdf_fonts()
+    NAVY = colors.HexColor("#1f3b63")
+    H = ParagraphStyle("h", fontName=fb, fontSize=12.5, textColor=NAVY, spaceBefore=10, spaceAfter=5, leading=16)
+    SUB = ParagraphStyle("s", fontName=fb, fontSize=9, spaceBefore=6, spaceAfter=3, leading=12)
+    TX = ParagraphStyle("t", fontName=f, fontSize=9, leading=13)
+    TITLE = ParagraphStyle("T", fontName=fb, fontSize=16, leading=20, spaceAfter=6)
+
+    def cell(v, size, bold=False, align=0, color=None):
+        t = str(v)
+        blue = "#2f6fd6" in t
+        b = bold or "<b>" in t
+        t = re.sub(r"<[^>]+>", "", t).replace("&", "&amp;").replace("<", "&lt;")
+        stl = ParagraphStyle("c", fontName=fb if b else f, fontSize=size, leading=size + 2.5, alignment=align,
+                             textColor=colors.HexColor("#2f6fd6") if blue else (color or colors.black))
+        return Paragraph(t, stl)
+
+    W = landscape(A4)[0] - 24 * mm
+
+    def make_table(header, rows, cls=None, size=7.5, first_w=None, neg_red=False, days_col=None, hl_col=None):
+        n = len(header)
+        num_like = lambda s: bool(re.fullmatch(r"[-+]?[\d,.]+%?|-|", re.sub(r"<[^>]+>", "", str(s)).strip()))  # noqa: E731
+        data = [[cell(h, size, True, 1, colors.white) for h in header]]
+        for i, r in enumerate(rows):
+            line = []
+            for j, v in enumerate(r):
+                col = None
+                sv = re.sub(r"<[^>]+>", "", str(v)).replace(",", "").strip()
+                if neg_red and j >= 2:
+                    try:
+                        col = colors.HexColor("#d9534f") if float(sv) < 0 else None
+                    except ValueError:
+                        pass
+                if days_col is not None and j == days_col:
+                    try:
+                        dv = float(sv)
+                        col = colors.HexColor("#d9534f") if dv <= 10 else (colors.HexColor("#c58a00") if dv <= 14 else None)
+                    except ValueError:
+                        pass
+                line.append(cell(v, size, (cls and cls[i] in ("sum", "hl")) or (hl_col is not None and j == hl_col),
+                                 0 if j == 0 or not num_like(v) else 2, col))
+            data.append(line)
+        fw = first_w or min(42 * mm, W * 0.22)
+        other = (W - fw) / max(n - 1, 1)
+        widths = [fw] + [other] * (n - 1)
+        tb = Table(data, colWidths=widths, repeatRows=1)
+        st_ = [("BACKGROUND", (0, 0), (-1, 0), NAVY), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+               ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#c8cfd8")),
+               ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+               ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]
+        for i, c in enumerate(cls or []):
+            if c == "hl":
+                st_.append(("BACKGROUND", (0, i + 1), (-1, i + 1), colors.HexColor("#fff4d6")))
+            elif c == "sum":
+                st_.append(("BACKGROUND", (0, i + 1), (-1, i + 1), colors.HexColor("#eef0f3")))
+        if hl_col is not None:
+            st_.append(("BACKGROUND", (hl_col, 1), (hl_col, -1), colors.HexColor("#fff4d6")))
+        tb.setStyle(TableStyle(st_))
+        return tb
+
+    story = [Paragraph(title, TITLE)]
+    held = []  # 제목·소제목은 바로 다음 내용과 같은 쪽에 붙임
+
+    def put(flow, keep=True):
+        nonlocal held
+        if held and keep:
+            story.append(KeepTogether(held + [flow]))
+        else:
+            story.extend(held)
+            story.append(flow)
+        held = []
+
+    for it in items:
+        kind = it[0]
+        if kind == "h":
+            held.append(Paragraph(it[1], H))
+        elif kind == "sub":
+            held.append(Paragraph(it[1], SUB))
+        elif kind == "text":
+            put(Paragraph(it[1].replace("&", "&amp;").replace("<", "&lt;"), TX))
+        elif kind == "table":
+            header, rows, cls = it[1], it[2], it[3]
+            size = 7.5 if len(header) <= 14 else 6.3
+            tb = make_table(header, rows, cls, size=size, first_w=30 * mm if len(header) > 14 else None)
+            put(tb, keep=len(rows) < 30)
+            story.append(Spacer(1, 4))
+        elif kind == "df":
+            ttl, df, opt = it[1], it[2], it[3]
+            d = df.copy()
+            header = list(d.columns)
+            rows = []
+            for _, r in d.iterrows():
+                rows.append(["" if (isinstance(v, float) and pd.isna(v)) or v is None else
+                             (f"{v:,.0f}" if isinstance(v, (int, float, np.number)) else str(v)) for v in r.values])
+            days_col = header.index(opt["days_col"]) if opt.get("days_col") in header else None
+            hl_col = header.index(opt["hl_col"]) if opt.get("hl_col") in header else None
+            size = 7 if len(header) <= 14 else 6
+            tb = make_table(header, rows, None, size=size, first_w=48 * mm, neg_red=opt.get("neg_red", False),
+                            days_col=days_col, hl_col=hl_col)
+            held.append(Paragraph(ttl, SUB))
+            put(tb, keep=False)
+            story.append(Spacer(1, 6))
+        elif kind == "chart":
+            png = _chart_png(it[1], fpath)
+            put(Image(io.BytesIO(png), width=W, height=W * 4.6 / 13))
+    story.extend(held)
+    buf = io.BytesIO()
+
+    def footer(canv, doc):
+        canv.saveState()
+        canv.setFont(f, 7)
+        canv.setFillColor(colors.grey)
+        canv.drawRightString(landscape(A4)[0] - 12 * mm, 7 * mm, f"{title}  ·  {doc.page}쪽")
+        canv.restoreState()
+
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=12 * mm, rightMargin=12 * mm,
+                            topMargin=11 * mm, bottomMargin=12 * mm, title=title)
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return buf.getvalue()
+
+
+with pdf_slot:
+    sig = (getattr(up, "name", ""), str(base_date), str(st.session_state.get("rep_po_date")),
+           str(st.session_state.get("rep_week_month")))
+    b1, b2, _ = st.columns([1, 1, 4])
+    if b1.button("📄 PDF 만들기", key="mk_pdf", help="지금 화면의 일일 보고(1~5번)를 PDF로 만듭니다."):
+        try:
+            with st.spinner("PDF 만드는 중..."):
+                st.session_state["rep_pdf"] = (sig, build_report_pdf(
+                    REP_ITEMS, f"플랫폼사업부 일일 보고 · {base_date:%Y-%m-%d}"))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"PDF를 만들지 못했습니다: {e}")
+    saved = st.session_state.get("rep_pdf")
+    if saved and saved[0] == sig:
+        b2.download_button("⬇️ PDF 다운로드", data=saved[1], file_name=f"일일보고_{base_date:%Y%m%d}.pdf",
+                           mime="application/pdf", key="dl_pdf")
+    elif saved:
+        b2.caption("설정이 바뀌었어요. PDF를 다시 만들어 주세요.")
