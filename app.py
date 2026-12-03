@@ -886,8 +886,8 @@ st.sidebar.caption(
     + (f"쿠팡 현재고 기준: {stock_date:%Y-%m-%d}" if stock_date is not None else "재고 현황 시트 없음")
 )
 
-tab_report, tab_sales, tab_inv, tab_order, tab_set = st.tabs(
-    ["📨 일일 보고", "💰 매출 · 쿠팡 PO", "📦 재고 · 결품", "🏭 발주 시뮬레이터", "⚙️ 데이터 설정 · 점검"])
+tab_sales, tab_inv, tab_order, tab_report, tab_set = st.tabs(
+    ["💰 매출 · 쿠팡 PO", "📦 재고 · 결품", "🏭 발주 시뮬레이터", "📨 일일 보고", "⚙️ 데이터 설정 · 점검"])
 tab_raw, tab_tofu = tab_order.tabs(["원재료 (벤토나이트 볼·파쇄)", "두부모래"])
 
 # ─────────────────────────────────────────────
