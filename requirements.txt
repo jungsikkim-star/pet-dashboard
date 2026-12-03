@@ -1,5 +1,5 @@
 streamlit>=1.45
-pandas>=2.0
+pandas>=2.1
 numpy
 openpyxl
 plotly>=5.20

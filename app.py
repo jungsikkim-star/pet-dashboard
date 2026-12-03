@@ -107,6 +107,9 @@ def parse_stock(xls: pd.ExcelFile):
     c_type = find(lambda x: x == "유형")
     c_cur = find(lambda x: x.startswith("현재고"))
     c_in = find(lambda x: x == "입고예정")
+    c_a = find(lambda x: x.replace(" ", "") == "매입재고(a)" and x == "매입재고(a)")
+    c_b = find(lambda x: x.startswith("일평균"))
+    c_days = find(lambda x: x.startswith("출고 가능") or x.startswith("출고가능"))
     if None in (c_name, c_type, c_cur):
         return None, None
 
@@ -126,11 +129,124 @@ def parse_stock(xls: pd.ExcelFile):
         "유형": body.iloc[:, c_type].astype("string").str.strip(),
         "현재고": pd.to_numeric(body.iloc[:, c_cur], errors="coerce"),
         "입고예정": pd.to_numeric(body.iloc[:, c_in], errors="coerce") if c_in is not None else 0,
+        "매입재고(a)": pd.to_numeric(body.iloc[:, c_a], errors="coerce") if c_a is not None else np.nan,
+        "일평균(b)": pd.to_numeric(body.iloc[:, c_b], errors="coerce") if c_b is not None else np.nan,
+        "출고가능일수": pd.to_numeric(body.iloc[:, c_days], errors="coerce") if c_days is not None else np.nan,
     })
     df = df[df["sku id"].notna()].copy()
     df["sku id"] = df["sku id"].astype("int64")
     df[["현재고", "입고예정"]] = df[["현재고", "입고예정"]].fillna(0)
     return df.reset_index(drop=True), stock_date
+
+
+def parse_weekly_out(xls: pd.ExcelFile):
+    """SKU별 재고 현황(쿠팡) 시트 오른쪽 '○월 주차별 출고 현황' 블록 → (제목, DataFrame)"""
+    if STOCK_SHEET not in xls.sheet_names:
+        return None, None
+    raw = pd.read_excel(xls, STOCK_SHEET, header=None)
+    for i in range(min(20, len(raw))):
+        low = [str(v).strip().lower() for v in raw.iloc[i].tolist()]
+        idx = [j for j, v in enumerate(low) if v == "sku id"]
+        if len(idx) >= 2:
+            j0 = idx[1]
+            hdr = [str(v).strip() for v in raw.iloc[i, j0:].tolist()]
+            cols = {h: j0 + k for k, h in enumerate(hdr) if h and h != "nan"}
+            title = None
+            for k in range(i):
+                for v in raw.iloc[k, j0:j0 + 4].tolist():
+                    if isinstance(v, str) and "출고" in v:
+                        title = v.strip()
+            wk = [h for h in hdr if re.match(r"^\d+주차", h)]
+            body = raw.iloc[i + 1:]
+            df = pd.DataFrame({"품명": body.iloc[:, cols.get("품명")], "유형": body.iloc[:, cols.get("유형")]})
+            if "합계" in cols:
+                df["합계"] = pd.to_numeric(body.iloc[:, cols["합계"]], errors="coerce")
+            for w in wk:
+                df[w] = pd.to_numeric(body.iloc[:, cols[w]], errors="coerce")
+            df = df[df["품명"].notna()].reset_index(drop=True)
+            return title, df
+    return None, None
+
+
+def parse_note(xls: pd.ExcelFile):
+    """요약 시트의 '- 특이사항: …' 문구"""
+    if SUMMARY_SHEET not in xls.sheet_names:
+        return None
+    raw = pd.read_excel(xls, SUMMARY_SHEET, header=None, nrows=30)
+    for v in raw.values.ravel():
+        if isinstance(v, str) and "특이사항" in v:
+            return v.split(":", 1)[1].strip() if ":" in v else v.strip()
+    return None
+
+
+def parse_schedule(xls: pd.ExcelFile):
+    """입고스케줄 시트 → (업데이트 문구, DataFrame). 병합된 구분·품명·현재고는 아래로 채움"""
+    name = next((n for n in xls.sheet_names if n.replace(" ", "") == "입고스케줄"), None)
+    if name is None:
+        return None, None
+    raw = pd.read_excel(xls, name, header=None)
+    upd = None
+    for v in raw.iloc[:3].values.ravel():
+        if isinstance(v, str) and "업데이트" in v:
+            upd = v.strip("() ")
+    for i in range(min(10, len(raw))):
+        row = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[i].tolist()]
+        if "구분" in row and "품명" in row:
+            sub = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[i + 1].tolist()] if i + 1 < len(raw) else []
+            names = []
+            for j, h in enumerate(row):
+                hh = sub[j] if j < len(sub) and sub[j] else h
+                names.append(hh)
+            start = i + 2 if any(sub) else i + 1
+            body = raw.iloc[start:].copy()
+            body.columns = [n if n else f"_{j}" for j, n in enumerate(names)]
+            keep = [c for c in ["구분", "품명", "현재고", "발주일", "발주수량", "입항일", "입고일", "상태/비고", "예상 합계"]
+                    if c in body.columns]
+            df = body[keep].copy()
+            df = df.dropna(how="all")
+            new_item = df["품명"].notna()
+            df["구분"] = df["구분"].ffill()
+            grp = new_item.cumsum()
+            for c in ("품명", "현재고", "예상 합계"):
+                if c in df.columns:
+                    df[c] = df.groupby(grp)[c].transform(lambda x: x.ffill())
+            df["_첫줄"] = new_item.values
+            for c in df.columns:
+                if df[c].dtype == object:
+                    df[c] = df[c].map(lambda v: v.replace("\n", " / ") if isinstance(v, str) else v)
+            return upd, df.reset_index(drop=True)
+    return upd, None
+
+
+def parse_actual_stock_block(xls: pd.ExcelFile):
+    """sku별 실재고량 시트의 가장 최근 월 블록 → DataFrame(품명, 유형, 날짜 열들)"""
+    name = next((n for n in xls.sheet_names if n.replace(" ", "").startswith("sku별실재고량")), None)
+    if name is None:
+        return None
+    raw = pd.read_excel(xls, name, header=None)
+    heads = [i for i in range(len(raw)) if str(raw.iat[i, 1]).strip().lower() == "sku id"]
+    if not heads:
+        return None
+    h = heads[-1]
+    cols = {}
+    for j in range(4, raw.shape[1]):
+        v = raw.iat[h, j]
+        if pd.isna(v):
+            continue
+        t = (str(int(v)) if isinstance(v, (int, float, np.integer, np.floating)) else str(v).strip()).zfill(4)
+        if re.fullmatch(r"\d{4}", t) and 1 <= int(t[:2]) <= 12:
+            cols[j] = f"{int(t[:2])}/{int(t[2:])}"
+    rows = []
+    for i in range(h + 1, len(raw)):
+        nm = raw.iat[i, 2]
+        if pd.isna(nm) or str(raw.iat[i, 1]).strip().lower() == "sku id":
+            break
+        r = {"구분": "원재료" if str(raw.iat[i, 1]).strip() == "원재료" else "", "품명": str(nm).strip(),
+             "유형": raw.iat[i, 3]}
+        for j, lab in cols.items():
+            r[lab] = pd.to_numeric(raw.iat[i, j], errors="coerce")
+        rows.append(r)
+    return pd.DataFrame(rows)
 
 
 def parse_summary(xls: pd.ExcelFile, fallback_year: int):
@@ -599,13 +715,17 @@ def load_workbook(data: bytes):
         raw_mat = parse_raw_sheet(xls)
     raw_fallback = parse_summary_raw_stock(xls) if raw_mat is None else {}
     raw_erp = parse_erp_raw_stock(xls)
+    wk_title, wk_out = parse_weekly_out(xls)
+    sched_upd, sched = parse_schedule(xls)
+    report = {"note": parse_note(xls), "wk_title": wk_title, "wk_out": wk_out,
+              "sched_upd": sched_upd, "sched": sched, "actual": parse_actual_stock_block(xls)}
 
     if tofu is None:
         tofu = parse_tofu_sheet(xls)
     tofu_fallback = parse_summary_tofu_stock(xls) if tofu is None else {}
 
     return (buy, out, stock, stock_date, target, prior, names, grp_target, raw_mat, raw_fallback,
-            tofu, tofu_fallback, mightypet, raw_erp, stock_in_name)
+            tofu, tofu_fallback, mightypet, raw_erp, stock_in_name, report)
 
 
 # ─────────────────────────────────────────────
@@ -624,7 +744,7 @@ GROUPS = [
 ]
 TYPE2GRP = {t: g for g, ts in GROUPS for t in ts}
 GRP_ORDER = [g for g, _ in GROUPS]
-BRANDS = ("코멧", "탐사", "홈플래닛")
+BRANDS = ("코멧", "탐사", "홈플래닛", "마이티펫")
 BRAND_GROUPS = ("강아지 기저귀", "주방용품")  # 브랜드별로 펼칠 상품군
 TYPE_SPLIT_GROUPS = ("벤토 모래(볼·파쇄)",)  # 유형별로 펼칠 상품군
 
@@ -713,7 +833,8 @@ if up is None:
 
 try:
     (buy, out, stock, stock_date, target, prior, sku_names, grp_target_xl,
-     raw_mat_xl, raw_fallback, tofu_xl, tofu_fallback, mightypet_xl, raw_erp, stock_in_name) = load_workbook(up.getvalue())
+     raw_mat_xl, raw_fallback, tofu_xl, tofu_fallback, mightypet_xl, raw_erp, stock_in_name,
+     report_xl) = load_workbook(up.getvalue())
 except Exception as e:  # noqa: BLE001
     st.error(f"엑셀을 읽지 못했습니다: {e}")
     st.stop()
@@ -765,8 +886,8 @@ st.sidebar.caption(
     + (f"쿠팡 현재고 기준: {stock_date:%Y-%m-%d}" if stock_date is not None else "재고 현황 시트 없음")
 )
 
-tab_sales, tab_inv, tab_order, tab_set = st.tabs(
-    ["💰 매출 · 쿠팡 PO", "📦 재고 · 결품", "🏭 발주 시뮬레이터", "⚙️ 데이터 설정 · 점검"])
+tab_report, tab_sales, tab_inv, tab_order, tab_set = st.tabs(
+    ["📨 일일 보고", "💰 매출 · 쿠팡 PO", "📦 재고 · 결품", "🏭 발주 시뮬레이터", "⚙️ 데이터 설정 · 점검"])
 tab_raw, tab_tofu = tab_order.tabs(["원재료 (벤토나이트 볼·파쇄)", "두부모래"])
 
 # ─────────────────────────────────────────────
@@ -1749,3 +1870,347 @@ with tab_set:
         st.caption("RAW_매입 품목명이 출고/재고 시트 품명과 달라 SKU를 못 찾은 경우입니다. "
                    "출고 기록이 없는 신규 품목이면 정상입니다.")
         st.dataframe(unm, hide_index=True, use_container_width=True)
+
+
+# ─────────────────────────────────────────────
+# 0. 일일 보고 (메일 보고 1~5번 구성 그대로)
+# ─────────────────────────────────────────────
+def html_table(header, rows, row_cls=None, first_left=True):
+    """header: [str], rows: [[str]] → 보고서 스타일 표 HTML"""
+    h = "".join(f"<th>{c}</th>" for c in header)
+    body = ""
+    for i, r in enumerate(rows):
+        cls = f' class="{row_cls[i]}"' if row_cls and row_cls[i] else ""
+        body += f"<tr{cls}>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>"
+    return f'<div class="htw"><table class="ht rep">{"<tr>" + h + "</tr>"}{body}</table></div>'
+
+
+def won(x):
+    return "-" if x is None or pd.isna(x) or abs(x) < 0.5 else f"{x:,.0f}"
+
+
+def mil(x, d=0):
+    return "-" if x is None or pd.isna(x) or abs(x) < 0.5 else f"{x / 1e6:,.{d}f}"
+
+
+def pct0(x, color=False):
+    if x is None or pd.isna(x) or np.isinf(x):
+        return "-"
+    t = f"{x * 100:.0f}%"
+    return f'<span style="color:#2f6fd6;font-weight:700">{t}</span>' if color and x >= 1 else t
+
+
+REP_CSS = """
+<style>
+table.rep td:first-child{font-weight:600}
+table.rep th{background:#1f3b63;color:#fff;text-align:center}
+table.rep tr.sum td{font-weight:800;background:rgba(127,127,127,.10)}
+table.rep tr.hl td{background:rgba(255,214,102,.18);font-weight:700}
+table.rep tr.subr2 td{border-top:none;opacity:.92}
+.note{border-left:4px solid #e0a100;background:rgba(224,161,0,.08);padding:8px 12px;border-radius:6px;margin:6px 0 12px;
+      font-size:14px}
+</style>
+"""
+
+rb = buy[~buy["직송예정"]].copy()  # 보고는 실제 RAW 숫자만
+rb["보고구분"] = np.select(
+    [rb["구분"] == "제품", rb["유형"].isin(["두부", "마이티펫"]), rb["유형"] == "기저귀"],
+    ["제품(벤토)", "상품(두부)", "상품(기저귀)"], default="상품(기타)")
+
+
+def po_label(r):
+    if r["유형"] == "두부":
+        return "두부_쿠팡"
+    if r["유형"] == "마이티펫":
+        return "두부_네이버(마이티펫)"
+    if r["유형"] == "기저귀":
+        return f"{r['브랜드'] if r['브랜드'] != '기타' else ''} 반려견 기저귀".strip()
+    return r["유형"]
+
+
+WEEK_ROWS = [("제품(모래)", lambda d: d["구분"] == "제품"),
+             ("상품(두부)", lambda d: d["유형"].isin(["두부", "마이티펫"])),
+             ("상품(기저귀)", lambda d: d["유형"] == "기저귀"),
+             ("상품(리빙용품)", lambda d: d["유형"] == "리빙용품"),
+             ("상품(필름)", lambda d: d["유형"] == "필름"),
+             ("상품(장작)", lambda d: d["유형"] == "장작"),
+             ("상품(기타)", lambda d: d["유형"].isin(["필터", "트리"]))]
+
+with tab_report:
+    st.markdown(CSS + REP_CSS, unsafe_allow_html=True)
+    y, m = cur_p.year, cur_p.month
+
+    # ── 1. 금일 실적 요약
+    st.markdown('<div class="sec">1. 금일 실적 요약</div>', unsafe_allow_html=True)
+    po = rb[rb["발주일"].notna() & (rb["발주일"] <= base_ts)]
+    po_dates = sorted(po["발주일"].dt.normalize().unique(), reverse=True)[:10]
+    last_po = None
+    if po_dates:
+        last_po = st.selectbox(
+            "금일 수주 기준 발주일", po_dates, index=0, key="rep_po_date",
+            format_func=lambda d: f"{pd.Timestamp(d):%m/%d (%a)}".replace("Mon", "월").replace("Tue", "화")
+            .replace("Wed", "수").replace("Thu", "목").replace("Fri", "금").replace("Sat", "토").replace("Sun", "일"),
+            help="기본값은 기준일까지 가장 최근 발주일입니다. 아침 보고처럼 전날 수주를 보려면 하루 전 날짜를 고르세요.")
+        last_po = pd.Timestamp(last_po)
+    today_po = po[po["발주일"].dt.normalize() == last_po] if last_po is not None else po.iloc[0:0]
+    month_rows = rb[rb["ym"] == cur_p]
+    rep_tgt = target.get((y, m))
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"금일 총 수주액 ({last_po:%m/%d} 발주)" if last_po is not None else "금일 총 수주액",
+              f"{today_po['금액(원)'].sum():,.0f}원")
+    k2.metric(f"{m}월 누적 매출", f"{month_rows['금액(원)'].sum() / 1e6:,.0f}백만원",
+              f"기준일까지 납품 {month_rows.loc[month_rows['날짜'] <= base_ts, '금액(원)'].sum() / 1e6:,.0f}백만",
+              delta_color="off", help="RAW_매입에서 날짜(납품일)가 이번 달인 수주 합계 (납품 예정분 포함)")
+    k3.metric(f"{m}월 목표 (요약 시트)", f"{rep_tgt / 1e6:,.0f}백만원" if rep_tgt else "-",
+              f"달성률 {month_rows['금액(원)'].sum() / rep_tgt * 100:.0f}%" if rep_tgt else None, delta_color="off")
+    gsum = sum(grp_target.values()) if grp_target else 0
+    k4.metric(f"{m}월 목표 (상품군 합계)", f"{gsum / 1e6:,.0f}백만원" if gsum else "-",
+              f"달성률 {month_rows['금액(원)'].sum() / gsum * 100:.0f}%" if gsum else None, delta_color="off")
+    note = report_xl.get("note")
+    if note:
+        st.markdown(f'<div class="note"><b>특이사항</b> · {note}</div>', unsafe_allow_html=True)
+
+    c1, c2 = st.columns([2, 3])
+    with c1:
+        st.markdown("**금일 수주 내역** (단위: 원)")
+        if len(today_po):
+            tp = today_po.assign(라벨=today_po.apply(po_label, axis=1))
+            g = (tp.groupby(["구분", "라벨"]).agg(금액=("금액(원)", "sum"), 납기=("날짜", "max")).reset_index())
+            g["_o"] = g["구분"].map({"제품": 0, "상품": 1}).fillna(2)
+            g = g.sort_values(["_o", "금액"], ascending=[True, False])
+            rows, prev = [], None
+            for _, r in g.iterrows():
+                rows.append([r["구분"] if r["구분"] != prev else "", r["라벨"], won(r["금액"]), f"~{r['납기']:%m/%d}"])
+                prev = r["구분"]
+            rows.append(["합계", "", f"<b>{won(g['금액'].sum())}</b>", ""])
+            st.markdown(html_table(["구분", "유형", "금일 실적", "납기"], rows, [""] * (len(rows) - 1) + ["sum"]),
+                        unsafe_allow_html=True)
+        else:
+            st.caption("기준일까지 수주가 없습니다.")
+    with c2:
+        months_opt = [cur_p - i for i in range(0, 4)]
+        wp = st.selectbox("주차별 매출 현황 (단위: 백만원)", months_opt, index=0,
+                          format_func=lambda p: f"{p.year}년 {p.month}월", key="rep_week_month")
+        wd = rb[rb["ym"] == wp]
+        weeks = sorted(wd["주차"].dropna().unique(), key=lambda w: int(re.sub(r"\D", "", str(w)) or 0))
+        hdr = ["구분"] + [str(w) for w in weeks] + ["합계"]
+        tot = [wd.loc[wd["주차"] == w, "금액(원)"].sum() for w in weeks]
+        rows = [[f"{wp.month}월 전체 매출"] + [mil(v, 1) for v in tot] + [mil(sum(tot), 1)]]
+        cls = ["hl"]
+        for lab, fn in WEEK_ROWS:
+            sub = wd[fn(wd)]
+            vals = [sub.loc[sub["주차"] == w, "금액(원)"].sum() for w in weeks]
+            if sum(vals) == 0 and lab == "상품(기타)":
+                continue
+            rows.append([lab] + [mil(v, 1) for v in vals] + [mil(sum(vals), 1)])
+            cls.append("")
+        wow = ["-"] + [pct0(tot[i] / tot[i - 1] - 1) if tot[i - 1] else "-" for i in range(1, len(tot))]
+        prev_full = rb.loc[rb["ym"] == wp - 1, "금액(원)"].sum()
+        rows.append(["변동폭(WoW)"] + wow + [f"전월 대비 {pct0(sum(tot) / prev_full - 1)}" if prev_full else "-"])
+        prod_share = [wd.loc[(wd["주차"] == w) & (wd["구분"] == "제품"), "금액(원)"].sum() / t if t else np.nan
+                      for w, t in zip(weeks, tot)]
+        rows.append(["제품 비중"] + [pct0(v) for v in prod_share]
+                    + [pct0(wd.loc[wd["구분"] == "제품", "금액(원)"].sum() / sum(tot)) if sum(tot) else "-"])
+        cls += ["", ""]
+        st.markdown(html_table(hdr, rows, cls), unsafe_allow_html=True)
+        if wp == cur_p:
+            st.caption("이번 달은 납품 예정 수주까지 포함한 숫자입니다.")
+
+    # ── 2. 매출 목표 및 달성 현황
+    st.markdown('<div class="sec">2. 매출 목표 및 달성 현황</div><div class="cap">단위: 백만원 · 목표는 요약 시트 목표매출 행, '
+                '실적은 RAW_매입 합계</div>', unsafe_allow_html=True)
+    act_m = {mm: rb.loc[rb["ym"] == pd.Period(year=y, month=mm, freq="M"), "금액(원)"].sum() for mm in range(1, m + 1)}
+    tgt_m = {mm: target.get((y, mm)) for mm in range(1, 13)}
+
+    def prior_val(mm):
+        v = prior.get((y - 1, mm))
+        if v:
+            return v
+        rv = rb.loc[rb["ym"] == pd.Period(year=y - 1, month=mm, freq="M"), "금액(원)"].sum()
+        return rv or None
+
+    grp_m = {}
+    for (per, lab), v in grp_target_xl.items():
+        if per.startswith(str(y)) and label_to_group(lab):
+            mm = int(per[5:7])
+            grp_m[mm] = grp_m.get(mm, 0) + v
+    mlist = list(range(1, m + 1))
+    hdr = ["구분", "누계"] + [f"{mm}월" + ("(집계)" if mm == m else "") for mm in mlist]
+    t_cum = sum(tgt_m[mm] or 0 for mm in mlist)
+    a_cum = sum(act_m.values())
+    p_cum = sum(prior_val(mm) or 0 for mm in mlist)
+    rows = [["목표매출"] + [mil(t_cum)] + [mil(tgt_m[mm]) for mm in mlist],
+            ["매출실적"] + [f"<b>{mil(a_cum)}</b>"] + [f"<b>{mil(act_m[mm])}</b>" for mm in mlist],
+            ["달성률"] + [pct0(a_cum / t_cum, True) if t_cum else "-"]
+            + [pct0(act_m[mm] / tgt_m[mm], True) if tgt_m[mm] else "-" for mm in mlist],
+            [f"전년({y - 1})"] + [mil(p_cum)] + [mil(prior_val(mm)) for mm in mlist],
+            ["성장률(YoY)"] + [pct0(a_cum / p_cum - 1) if p_cum else "-"]
+            + [pct0(act_m[mm] / prior_val(mm) - 1) if prior_val(mm) and mm != m else "-" for mm in mlist]]
+    cls = ["", "hl", "", "", ""]
+    if grp_m:
+        g_cum = sum(grp_m.get(mm, 0) for mm in mlist)
+        rows.append(["목표(상품군 합계)", "-"] + [mil(grp_m.get(mm)) for mm in mlist])
+        rows.append(["달성률(상품군 기준)", "-"] + [pct0(act_m[mm] / grp_m[mm], True) if grp_m.get(mm) else "-"
+                                              for mm in mlist])
+        cls += ["", ""]
+    st.markdown(html_table(hdr, rows, cls), unsafe_allow_html=True)
+
+    # ── 3. 품목별 매출 추이 및 비중
+    st.markdown('<div class="sec">3. 품목별 매출 추이</div><div class="cap">단위: 백만원 · '
+                'C/N = 두부 쿠팡/네이버(마이티펫)</div>', unsafe_allow_html=True)
+    trend = rb[rb["ym"] <= cur_p]
+    pv = trend.pivot_table(index="ym", columns="보고구분", values="금액(원)", aggfunc="sum", fill_value=0) / 1e6
+    cats = [("제품(벤토)", "#5b9bd5"), ("상품(두부)", "#ed7d31"), ("상품(기타)", "#a5a5a5"), ("상품(기저귀)", "#70ad47")]
+    xs = [f"{p.year % 100}'{p.month:02d}" + ("(집계중)" if p == cur_p else "") for p in pv.index]
+    fig = go.Figure()
+    for c, col in cats:
+        if c in pv.columns:
+            vals = pv[c].values
+            fig.add_bar(x=xs, y=vals, name=c, marker_color=col,
+                        text=[f"{v:,.0f}" if v >= 1 else "" for v in vals], textposition="inside",
+                        insidetextanchor="middle")
+    total = pv.sum(axis=1).values
+    fig.add_scatter(x=xs, y=total, name="총합계", mode="lines+markers+text", line=dict(color="#ffc000", width=3),
+                    marker=dict(symbol="square", size=9), text=[f"<b>{v:,.0f}</b>" for v in total],
+                    textposition="top center")
+    tofu_c = trend[trend["유형"] == "두부"].groupby("ym")["금액(원)"].sum() / 1e6
+    tofu_n = trend[trend["유형"] == "마이티펫"].groupby("ym")["금액(원)"].sum() / 1e6
+    for x, p in zip(xs, pv.index):
+        if tofu_n.get(p, 0) >= 1:
+            fig.add_annotation(x=x, y=float(pv.loc[p, [c for c, _ in cats[:2] if c in pv.columns]].sum()),
+                               text=f"C {tofu_c.get(p, 0):,.0f}<br>N {tofu_n.get(p, 0):,.0f}", showarrow=False,
+                               xshift=30, font=dict(size=10, color="#ed7d31"), align="left")
+    fig.update_layout(barmode="stack", height=430, margin=dict(t=30, b=10), uniformtext_minsize=9,
+                      uniformtext_mode="hide", legend=dict(orientation="h", y=-0.12),
+                      yaxis=dict(showgrid=False, showticklabels=False))
+    st.plotly_chart(fig, use_container_width=True)
+
+    yr = rb[(rb["ym"].dt.year == y) & (rb["ym"] <= cur_p)]
+    hdr = ["구분", f"{y % 100}년 누적", "%"]
+    for mm in mlist:
+        hdr += [f"{mm}월" + ("(집계)" if mm == m else ""), "%"]
+    rows = []
+    for lab, fn in [("제품", lambda d: d["구분"] == "제품"), ("상품", lambda d: d["구분"] != "제품")]:
+        r = [lab]
+        cum = yr.loc[fn(yr), "금액(원)"].sum()
+        r += [mil(cum), pct0(cum / yr["금액(원)"].sum()) if yr["금액(원)"].sum() else "-"]
+        for mm in mlist:
+            d = yr[yr["ym"] == pd.Period(year=y, month=mm, freq="M")]
+            v = d.loc[fn(d), "금액(원)"].sum()
+            r += [mil(v), pct0(v / d["금액(원)"].sum()) if d["금액(원)"].sum() else "-"]
+        rows.append(r)
+    r = ["총 매출액", mil(yr["금액(원)"].sum()), "-"]
+    for mm in mlist:
+        r += [mil(yr.loc[yr["ym"] == pd.Period(year=y, month=mm, freq="M"), "금액(원)"].sum()), "-"]
+    rows.append(r)
+    st.markdown(html_table(hdr, rows, ["", "", "sum"]), unsafe_allow_html=True)
+
+    # ── 4. 품목 유형별 수주 내역 (상세)
+    st.markdown(f'<div class="sec">4. 품목 유형별 수주 내역 (상세) · {m}월</div>', unsafe_allow_html=True)
+    cm = rb[rb["ym"] == cur_p]
+    wks = sorted(cm["주차"].dropna().unique(), key=lambda w: int(re.sub(r"\D", "", str(w)) or 0))
+
+    def wk_table(df):
+        rows = [[w, won(df.loc[df["주차"] == w, "수량(BOX)"].sum()), won(df.loc[df["주차"] == w, "금액(원)"].sum())]
+                for w in wks if df.loc[df["주차"] == w, "금액(원)"].sum() > 0]
+        rows.append(["총 합계", won(df["수량(BOX)"].sum()), won(df["금액(원)"].sum())])
+        return html_table(["주차", "수량(BOX)", "금액(원)"], rows, [""] * (len(rows) - 1) + ["sum"])
+
+    blocks = [("1) 모래 수주 내역 (벤토나이트+두부)", cm[(cm["구분"] == "제품") | cm["유형"].isin(["두부", "마이티펫"])]),
+              ("3) 모니터 보호필름", cm[cm["유형"] == "필름"]),
+              ("4) 리빙용품", cm[cm["유형"] == "리빙용품"]),
+              ("5) 장작", cm[cm["유형"] == "장작"])]
+    dia = cm[cm["유형"] == "기저귀"]
+    cA, cB, cC = st.columns(3)
+    with cA:
+        st.markdown(f"**{blocks[0][0]}**")
+        st.markdown(wk_table(blocks[0][1]), unsafe_allow_html=True)
+        st.markdown("**2) 반려견 기저귀**")
+        rows, cls = [], []
+        for w in wks:
+            for i, b in enumerate([b for b in ("탐사", "코멧", "마이티펫", "기타") if b in dia["브랜드"].unique()]):
+                d = dia[(dia["주차"] == w) & (dia["브랜드"] == b)]
+                if d["금액(원)"].sum() > 0:
+                    rows.append([w, b, won(d["수량(BOX)"].sum()), won(d["금액(원)"].sum())])
+                    cls.append("")
+        rows.append(["총 합계", "", won(dia["수량(BOX)"].sum()), won(dia["금액(원)"].sum())])
+        cls.append("sum")
+        st.markdown(html_table(["주차", "구분", "수량(BOX)", "금액(원)"], rows, cls), unsafe_allow_html=True)
+    with cB:
+        for t, d in blocks[1:3]:
+            st.markdown(f"**{t}**")
+            st.markdown(wk_table(d), unsafe_allow_html=True)
+    with cC:
+        st.markdown(f"**{blocks[3][0]}**")
+        st.markdown(wk_table(blocks[3][1]), unsafe_allow_html=True)
+        others = cm[cm["유형"].isin(["필터", "트리"])]
+        if others["금액(원)"].sum() > 0:
+            st.markdown("**기타 (필터·트리)**")
+            st.markdown(wk_table(others), unsafe_allow_html=True)
+
+    # ── 5. 출고 및 재고 관련 현황
+    st.markdown('<div class="sec">5. 출고 및 재고 관련 현황</div>', unsafe_allow_html=True)
+
+    def red_neg(v):
+        return "color:#e05a47;font-weight:600" if isinstance(v, (int, float, np.number)) and pd.notna(v) and v < 0 else ""
+
+    t1, t2 = st.columns(2)
+    with t1:
+        wo = report_xl.get("wk_out")
+        st.markdown(f"**1) {report_xl.get('wk_title') or f'{m}월 출고 data'}**")
+        if wo is not None and len(wo):
+            num = [c for c in wo.columns if c not in ("품명", "유형")]
+            wo2 = wo.copy()
+            wo2 = wo2.loc[:, ["품명", "유형"] + [c for c in num if c == "합계" or wo2[c].fillna(0).sum() > 0]]
+            st.dataframe(wo2.style.format({c: "{:,.0f}" for c in wo2.columns if c not in ("품명", "유형")}, na_rep="-")
+                         .map(lambda v: "background-color:rgba(255,214,102,.25);font-weight:700", subset=["합계"]
+                              if "합계" in wo2.columns else None),
+                         hide_index=True, use_container_width=True, height=min(36 * (len(wo2) + 1), 720))
+        else:
+            st.caption("SKU별 재고 현황(쿠팡) 시트에서 주차별 출고 블록을 찾지 못했습니다.")
+    with t2:
+        st.markdown("**2) 쿠팡 SKU별 잔여 매입재고 및 출고 가능일**")
+        if stock is not None:
+            cs = stock[["품명", "유형", "매입재고(a)", "일평균(b)", "출고가능일수"]].copy()
+            if cs["매입재고(a)"].isna().all():
+                cs["매입재고(a)"] = stock["현재고"] + stock["입고예정"]
+
+            def days_color(v):
+                if pd.isna(v):
+                    return ""
+                return "color:#e05a47;font-weight:700" if v <= 10 else ("color:#d4a017;font-weight:600" if v <= 14 else "")
+            st.dataframe(cs.style.format({"매입재고(a)": "{:,.0f}", "일평균(b)": "{:,.0f}", "출고가능일수": "{:,.0f}"},
+                                         na_rep="-").map(days_color, subset=["출고가능일수"]),
+                         hide_index=True, use_container_width=True, height=min(36 * (len(cs) + 1), 720))
+            st.caption("출고 가능일수 10일 이하 빨강, 14일 이하 노랑")
+
+    st.markdown("**3) 실 잉여 보유 재고** · 빨간 숫자 = 부족(마이너스)")
+    act = report_xl.get("actual")
+    if act is not None and len(act):
+        datecols = [c for c in act.columns if c not in ("구분", "품명", "유형")]
+        filled = [c for c in datecols if act[c].notna().any()]
+        show = act[["품명", "유형"] + filled].copy()
+        show = show[show[filled].notna().any(axis=1)] if filled else show
+        st.dataframe(show.style.format({c: "{:,.0f}" for c in filled}, na_rep="").map(red_neg, subset=filled),
+                     hide_index=True, use_container_width=True, height=min(36 * (len(show) + 1), 760))
+    else:
+        st.caption("sku별 실재고량 시트를 찾지 못했습니다.")
+
+    st.markdown("**4) 원료 및 상품 재고 현황 (입고 스케줄)**"
+                + (f" · {report_xl['sched_upd']}" if report_xl.get("sched_upd") else ""))
+    sc = report_xl.get("sched")
+    if sc is not None and len(sc):
+        show = sc.drop(columns="_첫줄").astype(object).copy()
+        for c in ("구분", "품명", "현재고", "예상 합계"):
+            if c in show.columns:
+                show.loc[~sc["_첫줄"].values, c] = ""
+        show.loc[show["구분"].duplicated() & (show["구분"] != ""), "구분"] = ""
+        for c in show.columns:
+            show[c] = show[c].map(lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v))
+                                  else (f"{v:,.0f}" if isinstance(v, (int, float, np.number)) else
+                                        (v.strftime("%m/%d") if hasattr(v, "strftime") else str(v))))
+        rows = show.values.tolist()
+        cls = ["" if f else "subr2" for f in sc["_첫줄"].values]
+        st.markdown(html_table(list(show.columns), rows, cls), unsafe_allow_html=True)
+    else:
+        st.caption("입고스케줄 시트를 찾지 못했습니다.")
