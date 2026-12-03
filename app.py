@@ -258,17 +258,113 @@ def parse_raw_sheet(xls: pd.ExcelFile):
             df["원재료"] = df["원재료"].str.replace("벤토나이트", "").str.replace("_", "").str.replace("모래", "").str.strip()
             df.loc[df["원재료"].str.contains("볼", na=False), "원재료"] = "볼"
             df.loc[df["원재료"].str.contains("파쇄", na=False), "원재료"] = "파쇄"
-            df.loc[df["구분"].str.contains("현재", na=False), "구분"] = "현재고"
-            df.loc[df["구분"].str.contains("입고|예정", na=False), "구분"] = "입고예정"
+            df["구분"] = df["구분"].map(norm_kind)
             return df[df["원재료"].isin(RAW_MATS) & df["수량(톤)"].notna()].reset_index(drop=True)
     return None
 
 
+def norm_kind(v):
+    """구분 칸 → 현재고 / 발주완료 / 입고예정 / 입고완료"""
+    t = str(v).replace(" ", "") if pd.notna(v) else ""
+    if "현재" in t:
+        return "현재고"
+    if "완료" in t and "입고" in t:
+        return "입고완료"
+    if "발주" in t:
+        return "발주완료"
+    if "입고" in t or "예정" in t:
+        return "입고예정"
+    return t
+
+
+ORDER_SHEET = "발주입고관리"   # 분류 | 품목 | 발주일 | 수량 | 단위 | 입고예정일 | 입고일 | 상태 | 비고
+CURSTOCK_SHEET = "현재고관리"  # 분류 | 품목 | 기준일 | 수량 | 단위 | 비고
+
+
+def _norm_cols(df):
+    df.columns = [str(c).strip().replace(" ", "") for c in df.columns]
+    return df
+
+
+def parse_order_sheets(xls: pd.ExcelFile):
+    """새 양식(발주입고관리 + 현재고관리) → (원재료, 두부, 마이티펫, 시트이름). 없으면 None"""
+    if ORDER_SHEET not in xls.sheet_names:
+        return None
+    od = _norm_cols(pd.read_excel(xls, ORDER_SHEET))
+    need = {"분류", "품목", "발주일", "수량"}
+    if not need <= set(od.columns):
+        return None
+    for c in ("입고예정일", "입고일"):
+        if c not in od.columns:
+            od[c] = pd.NaT
+    if "비고" not in od.columns:
+        od["비고"] = ""
+    od = od[od["품목"].notna() & od["분류"].notna()].copy()
+    for c in ("분류", "품목"):
+        od[c] = od[c].astype(str).str.strip()
+    od["발주일"] = pd.to_datetime(od["발주일"], errors="coerce")
+    od["입고예정일"] = pd.to_datetime(od["입고예정일"], errors="coerce")
+    od["입고일"] = pd.to_datetime(od["입고일"], errors="coerce")
+    od["수량"] = pd.to_numeric(od["수량"], errors="coerce")
+    od["비고"] = od["비고"].fillna("").astype(str)
+    od = od[od["수량"].notna()]
+    open_od = od[od["입고일"].isna()]  # 입고일이 빈 발주만 '입고예정'
+
+    cs = pd.DataFrame(columns=["분류", "품목", "기준일", "수량", "비고"])
+    if CURSTOCK_SHEET in xls.sheet_names:
+        cs = _norm_cols(pd.read_excel(xls, CURSTOCK_SHEET))
+        if {"분류", "품목", "기준일", "수량"} <= set(cs.columns):
+            cs = cs[cs["품목"].notna()].copy()
+            cs["분류"] = cs["분류"].astype(str).str.strip()
+            cs["품목"] = cs["품목"].astype(str).str.strip()
+            cs["기준일"] = pd.to_datetime(cs["기준일"], errors="coerce")
+            cs["수량"] = pd.to_numeric(cs["수량"], errors="coerce")
+            cs["비고"] = cs["비고"].fillna("").astype(str) if "비고" in cs.columns else ""
+            cs = cs[cs["수량"].notna()]
+
+    def mat_of(x):
+        return "볼" if "볼" in x else ("파쇄" if "파쇄" in x else None)
+
+    def build(kind, key_fn, key_col, qty_col):
+        a = cs[cs["분류"].str.contains(kind, na=False)]
+        b = open_od[open_od["분류"].str.contains(kind, na=False)]
+        rows = [{key_col: key_fn(r["품목"]), "품목": r["품목"], "구분": "현재고", "발주일": pd.NaT,
+                 "날짜": r["기준일"], qty_col: r["수량"], "비고": r["비고"]} for _, r in a.iterrows()]
+        rows += [{key_col: key_fn(r["품목"]), "품목": r["품목"], "구분": "입고예정", "발주일": r["발주일"],
+                  "날짜": r["입고예정일"], qty_col: r["수량"], "비고": r["비고"]} for _, r in b.iterrows()]
+        df = pd.DataFrame(rows, columns=[key_col, "품목", "구분", "발주일", "날짜", qty_col, "비고"])
+        return df[df[key_col].notna()].reset_index(drop=True)
+
+    rm = build("원재료", mat_of, "원재료", "수량(톤)")
+    tf = build("두부", flavor_of, "맛", "수량(박스)")
+    tf = tf[~tf["품목"].str.contains("마이티펫", na=False)].reset_index(drop=True)
+    mp_o = od[od["분류"].str.contains("마이티펫", na=False)]
+    mp = pd.DataFrame({
+        "분류": mp_o["분류"], "품목": mp_o["품목"],
+        "구분": np.where(mp_o["입고일"].isna(), "입고예정", "입고완료"),
+        "날짜": mp_o["입고예정일"].fillna(mp_o["발주일"] + pd.Timedelta(days=40)),
+        "수량": mp_o["수량"], "비고": mp_o["비고"],
+    }).reset_index(drop=True)
+    return rm, tf, mp, ORDER_SHEET
+
+
 def parse_stock_in_sheet(xls: pd.ExcelFile):
-    """재고입고관리 시트(원재료·두부모래·마이티펫 통합) → (원재료 df, 두부 df, 마이티펫 df). 없으면 (None, None, None)"""
-    if STOCK_IN_SHEET not in xls.sheet_names:
-        return None, None, None
-    raw = pd.read_excel(xls, STOCK_IN_SHEET, header=None)
+    """통합 양식(분류|품목|구분|날짜|수량|단위|비고) 시트를 찾아 읽음 → (원재료, 두부, 마이티펫, 시트이름).
+    시트 이름이 '재고입고관리'가 아니어도(예: 모래원재료) 머리글이 이 양식이면 읽음"""
+    names = [STOCK_IN_SHEET, "모래원재료"] + [n for n in xls.sheet_names
+                                         if any(k in n for k in ("재고입고", "원재료", "입고관리"))]
+    seen = []
+    for n in names:
+        if n in xls.sheet_names and n not in seen:
+            seen.append(n)
+            rm, tf, mp = _parse_stock_in(xls, n)
+            if rm is not None or tf is not None:
+                return rm, tf, mp, n
+    return None, None, None, None
+
+
+def _parse_stock_in(xls: pd.ExcelFile, sheet_name: str):
+    raw = pd.read_excel(xls, sheet_name, header=None)
     for i in range(min(10, len(raw))):
         row = [str(v).strip().replace(" ", "") if pd.notna(v) else "" for v in raw.iloc[i].tolist()]
         if "분류" in row and "구분" in row:
@@ -291,8 +387,7 @@ def parse_stock_in_sheet(xls: pd.ExcelFile):
                 "비고": body.iloc[:, cb].astype("string").fillna("") if cb is not None else "",
             })
             df = df[df["분류"].notna() & df["수량"].notna()]
-            df.loc[df["구분"].str.contains("현재", na=False), "구분"] = "현재고"
-            df.loc[df["구분"].str.contains("입고|예정", na=False), "구분"] = "입고예정"
+            df["구분"] = df["구분"].map(norm_kind)
 
             rm = df[df["분류"].str.contains("원재료", na=False)].copy()
             rm["원재료"] = np.where(rm["품목"].str.contains("볼", na=False), "볼",
@@ -302,8 +397,22 @@ def parse_stock_in_sheet(xls: pd.ExcelFile):
             tf = tf[tf["품목"].map(flavor_of).notna()].rename(columns={"수량": "수량(박스)"})
             tf["맛"] = tf["품목"].map(flavor_of)
             mp = df[df["분류"].str.contains("마이티펫", na=False)].copy()
-            return (rm[["원재료", "구분", "날짜", "수량(톤)", "비고"]].reset_index(drop=True),
-                    tf[["맛", "품목", "구분", "날짜", "수량(박스)", "비고"]].reset_index(drop=True),
+            def order_rows(d):
+                # '발주완료' 줄: 날짜 = 발주일 → 입고예정(예정일은 발주일 + 리드타임으로 계산)
+                d = d.copy()
+                d["발주일"] = pd.NaT
+                m = d["구분"] == "발주완료"
+                d.loc[m, "발주일"] = d.loc[m, "날짜"]
+                d.loc[m, "날짜"] = pd.NaT
+                d.loc[m, "구분"] = "입고예정"
+                return d
+            rm, tf = order_rows(rm), order_rows(tf)
+            mp = mp.copy()
+            m = mp["구분"] == "발주완료"
+            mp.loc[m, "날짜"] = mp.loc[m, "날짜"] + pd.Timedelta(days=40)
+            mp.loc[m, "구분"] = "입고예정"
+            return (rm[["원재료", "구분", "발주일", "날짜", "수량(톤)", "비고"]].reset_index(drop=True),
+                    tf[["맛", "품목", "구분", "발주일", "날짜", "수량(박스)", "비고"]].reset_index(drop=True),
                     mp.reset_index(drop=True))
     return None, None, None
 
@@ -335,8 +444,7 @@ def parse_tofu_sheet(xls: pd.ExcelFile):
                 "수량(박스)": pd.to_numeric(body.iloc[:, cq], errors="coerce"),
                 "비고": body.iloc[:, cb].astype("string") if cb is not None else "",
             })
-            df.loc[df["구분"].str.contains("현재", na=False), "구분"] = "현재고"
-            df.loc[df["구분"].str.contains("입고|예정", na=False), "구분"] = "입고예정"
+            df["구분"] = df["구분"].map(norm_kind)
             return df[df["맛"].notna() & df["수량(박스)"].notna()].reset_index(drop=True)
     return None
 
@@ -482,7 +590,11 @@ def load_workbook(data: bytes):
     if GROUP_TARGET_SHEET in xls.sheet_names:
         grp_target = parse_group_target(pd.read_excel(xls, GROUP_TARGET_SHEET, header=None))
 
-    raw_mat, tofu, mightypet = parse_stock_in_sheet(xls)
+    new_fmt = parse_order_sheets(xls)
+    if new_fmt is not None:
+        raw_mat, tofu, mightypet, stock_in_name = new_fmt
+    else:
+        raw_mat, tofu, mightypet, stock_in_name = parse_stock_in_sheet(xls)
     if raw_mat is None:
         raw_mat = parse_raw_sheet(xls)
     raw_fallback = parse_summary_raw_stock(xls) if raw_mat is None else {}
@@ -493,7 +605,7 @@ def load_workbook(data: bytes):
     tofu_fallback = parse_summary_tofu_stock(xls) if tofu is None else {}
 
     return (buy, out, stock, stock_date, target, prior, names, grp_target, raw_mat, raw_fallback,
-            tofu, tofu_fallback, mightypet, raw_erp)
+            tofu, tofu_fallback, mightypet, raw_erp, stock_in_name)
 
 
 # ─────────────────────────────────────────────
@@ -601,10 +713,12 @@ if up is None:
 
 try:
     (buy, out, stock, stock_date, target, prior, sku_names, grp_target_xl,
-     raw_mat_xl, raw_fallback, tofu_xl, tofu_fallback, mightypet_xl, raw_erp) = load_workbook(up.getvalue())
+     raw_mat_xl, raw_fallback, tofu_xl, tofu_fallback, mightypet_xl, raw_erp, stock_in_name) = load_workbook(up.getvalue())
 except Exception as e:  # noqa: BLE001
     st.error(f"엑셀을 읽지 못했습니다: {e}")
     st.stop()
+if stock_in_name:
+    RAW_SHEET = stock_in_name  # 화면 문구에 실제로 읽은 시트 이름을 씀
 
 buy = buy.copy()
 buy["상품군"] = buy["유형"].map(TYPE2GRP).fillna("기타")
@@ -727,7 +841,7 @@ with tab_set:
 
     if raw_mat_xl is not None:
         st.caption(f"원재료 현재고·입고예정은 엑셀 '{RAW_SHEET}' 시트에서 읽었습니다. 아래에서 고친 값은 새로고침하면 사라집니다.")
-        raw_init = raw_mat_xl[["원재료", "구분", "날짜", "수량(톤)", "비고"]].copy()
+        raw_init = raw_mat_xl.reindex(columns=["원재료", "구분", "발주일", "날짜", "수량(톤)", "비고"]).copy()
     else:
         st.warning(
             f"엑셀에 '{RAW_SHEET}' 시트가 없어 요약 시트 입고예정표의 현재고만 임시로 넣었습니다. "
@@ -738,13 +852,16 @@ with tab_set:
             {"원재료": m, "구분": "현재고", "날짜": base_ts, "수량(톤)": v, "비고": "요약 시트에서 읽음 · 확인 필요"}
             for m, v in raw_fallback.items()
         ], columns=["원재료", "구분", "날짜", "수량(톤)", "비고"])
+    raw_init = raw_init.reindex(columns=["원재료", "구분", "발주일", "날짜", "수량(톤)", "비고"])
     raw_init["날짜"] = pd.to_datetime(raw_init["날짜"], errors="coerce").dt.date
+    raw_init["발주일"] = pd.to_datetime(raw_init["발주일"], errors="coerce").dt.date
     raw_init["비고"] = raw_init["비고"].fillna("").astype(str)
     raw_rows = st.data_editor(
         raw_init, num_rows="dynamic", hide_index=True, use_container_width=True, key="raw_editor",
         column_config={
             "원재료": st.column_config.SelectboxColumn(options=RAW_MATS, required=True),
             "구분": st.column_config.SelectboxColumn(options=["현재고", "입고예정"], required=True),
+            "발주일": st.column_config.DateColumn("발주일", format="YYYY-MM-DD"),
             "날짜": st.column_config.DateColumn("날짜 (현재고 기준일 / 입고예정일)", format="YYYY-MM-DD"),
             "수량(톤)": st.column_config.NumberColumn(min_value=0, format="%.1f"),
             "비고": st.column_config.TextColumn("비고"),
@@ -764,21 +881,24 @@ with tab_set:
     tofu_incl_vf = st.checkbox("쿠팡 VF 현재고도 우리 재고에 더해서 보기", value=True, key="tofu_vf",
                                help="켜면 '평택 재고 + 쿠팡 VF 재고'가 소비자 출고로 줄어드는 것으로 계산합니다.")
     if tofu_xl is not None:
-        st.caption("두부모래 평택 재고·입고예정은 엑셀 '재고입고관리' 시트에서 읽었습니다. 아래에서 고친 값은 새로고침하면 사라집니다.")
-        tofu_init = tofu_xl[["품목", "구분", "날짜", "수량(박스)", "비고"]].copy()
+        st.caption(f"두부모래 평택 재고·입고예정은 엑셀 '{RAW_SHEET}' 시트에서 읽었습니다. 아래에서 고친 값은 새로고침하면 사라집니다.")
+        tofu_init = tofu_xl.reindex(columns=["품목", "구분", "발주일", "날짜", "수량(박스)", "비고"]).copy()
     else:
-        st.warning("엑셀에 '재고입고관리' 시트가 없어 요약 시트의 현재고만 임시로 넣었습니다 (입고예정 없음). "
+        st.warning(f"엑셀에 '{RAW_SHEET}' 시트가 없어 요약 시트의 현재고만 임시로 넣었습니다 (입고예정 없음). "
                    "시트를 만들어 주세요 (열: 분류 | 품목 | 구분 | 날짜 | 수량 | 단위 | 비고).")
         tofu_init = pd.DataFrame([
             {"품목": f"7L 두부_{k}", "구분": "현재고", "날짜": base_ts, "수량(박스)": v, "비고": "요약 시트에서 읽음 · 확인 필요"}
             for k, v in tofu_fallback.items()
         ], columns=["품목", "구분", "날짜", "수량(박스)", "비고"])
+    tofu_init = tofu_init.reindex(columns=["품목", "구분", "발주일", "날짜", "수량(박스)", "비고"])
     tofu_init["날짜"] = pd.to_datetime(tofu_init["날짜"], errors="coerce").dt.date
+    tofu_init["발주일"] = pd.to_datetime(tofu_init["발주일"], errors="coerce").dt.date
     tofu_init["비고"] = tofu_init["비고"].fillna("").astype(str)
     tofu_rows = st.data_editor(
         tofu_init, num_rows="dynamic", hide_index=True, use_container_width=True, key="tofu_editor",
         column_config={
             "구분": st.column_config.SelectboxColumn(options=["현재고", "입고예정"], required=True),
+            "발주일": st.column_config.DateColumn("발주일", format="YYYY-MM-DD"),
             "날짜": st.column_config.DateColumn("날짜 (현재고 기준일 / 입고예정일)", format="YYYY-MM-DD"),
             "수량(박스)": st.column_config.NumberColumn(min_value=0, format="%d"),
             "비고": st.column_config.TextColumn("비고"),
@@ -1146,6 +1266,31 @@ with tab_inv:
 RAW_HORIZON = 150
 
 
+def split_inbound(inb: pd.DataFrame, start, lead, qty_col):
+    """입고예정 정리.
+    - 새 양식(발주일 있음): 입고일이 빈 발주는 예정일이 지나도 '입고 대기'로 계산(오늘 들어온다고 봄)하고 지연으로 표시.
+      예정일이 비면 발주일 + 리드타임.
+    - 예전 양식(발주일 없음): 현재고 날짜 이전 입고예정은 이미 현재고에 포함됐다고 보고 뺌.
+    → (arrivals, included, delayed, undated)"""
+    inb = inb.copy()
+    od = pd.to_datetime(inb["발주일"], errors="coerce") if "발주일" in inb.columns else pd.Series(pd.NaT, index=inb.index)
+    # 입고예정은 '입고완료'로 바꾸기 전까지 계속 입고 대기로 봄 (날짜가 지나도 자동으로 빼지 않음)
+    explicit = pd.Series(True, index=inb.index)
+    inb["날짜"] = pd.to_datetime(inb["날짜"], errors="coerce").fillna(od + pd.Timedelta(days=int(lead)))
+    undated = inb[inb["날짜"].isna()]
+    keep = inb["날짜"].notna()
+    inb, explicit = inb[keep], explicit[keep]
+    dn = inb["날짜"].dt.normalize()
+    included = inb[(~explicit) & (dn <= start)]
+    delayed = inb[explicit & (dn < base_ts)]
+    use = inb[explicit | (dn > start)]
+    arrivals = {}
+    for d, q in zip(use["날짜"], use[qty_col]):
+        d = max(d.normalize(), base_ts, start)
+        arrivals[d] = arrivals.get(d, 0) + float(q)
+    return arrivals, included, delayed, undated
+
+
 def raw_plan(mat: str, rows: pd.DataFrame):
     rows = rows.copy()
     rows["날짜"] = pd.to_datetime(rows["날짜"], errors="coerce")
@@ -1160,22 +1305,14 @@ def raw_plan(mat: str, rows: pd.DataFrame):
     if len(st_rows):
         srow = st_rows.sort_values("날짜", na_position="first").iloc[-1]
         d = srow["날짜"].normalize() if pd.notna(srow["날짜"]) else base_ts
-        cand.append((d, 1, float(srow["수량(톤)"]), "재고입고관리 직접 입력"))
+        cand.append((d, 1, float(srow["수량(톤)"]), "시트 직접 입력"))
     if not cand:
         return None
     start, _, stock0, stock_src = max(cand)
 
     inb = rows[rows["구분"] == "입고예정"]
     inb = inb[~inb["비고"].astype(str).str.contains("완료", na=False)]
-    undated = inb[inb["날짜"].isna()]
-    inb = inb[inb["날짜"].notna()]
-    # 현재고 날짜 이전(같은 날 포함) 입고분은 이미 현재고에 들어 있다고 보고 뺌
-    included = inb[inb["날짜"].dt.normalize() <= start]
-    inb = inb[inb["날짜"].dt.normalize() > start]
-    arrivals = {}
-    for d, q in zip(inb["날짜"], inb["수량(톤)"]):
-        d = d.normalize()
-        arrivals[d] = arrivals.get(d, 0) + float(q)
+    arrivals, included, delayed, undated = split_inbound(inb, start, raw_lead, "수량(톤)")
 
     # 하루 사용량: ERP 일자별 재고가 있으면 '재고 감소량'(입고일 제외), 없으면 제품 납품 톤 ÷ 수율
     usage_src = "제품 납품 톤"
@@ -1233,14 +1370,14 @@ def raw_plan(mat: str, rows: pd.DataFrame):
     return {"start": start, "stock0": stock0, "stock_src": stock_src, "usage_src": usage_src,
             "erp_negative": stock_src.startswith("ERP") and stock0 < 0,
             "arrivals": arrivals, "undated": undated, "daily": daily,
-            "included": included,
+            "included": included, "delayed": delayed,
             "safety": safety, "days": days, "base": base_traj, "plan_traj": sim(arr2), "runout": runout,
             "planned": planned, "gap_in_lead": gap_in_lead, "low_in_lead": low_in_lead, "earliest": earliest}
 
 
 with tab_raw:
     st.subheader("원재료(벤토나이트) 발주 필요 시기")
-    st.caption("입고가 끝나면 현재고 수량과 날짜만 바꾸면 됩니다. 현재고 날짜 이전 입고예정은 자동으로 빠집니다.")
+    st.caption("입고되면 그 줄의 구분을 '입고완료'로 바꾸고 현재고 수량·날짜를 고치세요. 발주하면 구분 '발주완료', 날짜는 발주일로 한 줄 추가하면 됩니다 (입고일 = 발주일 + 리드타임).")
     st.caption(
         f"현재고 = ERP 일자별 재고(실재고량 시트)와 재고입고관리 현재고 중 최신  ·  "
         f"하루 사용량 = ERP 재고 감소량 최근 {raw_window}일 평균 (ERP 값이 없으면 제품 납품 톤 ÷ 수율 {raw_yield:g})  ·  "
@@ -1251,7 +1388,7 @@ with tab_raw:
     if raw_mat_xl is None and not raw_erp:
         st.error(
             f"⚠️ 올린 엑셀에 '{RAW_SHEET}' 시트가 없어, 숨겨진 요약 시트의 현재고만 임시로 쓰고 있습니다 "
-            "(입고 예정분 없음 → 결과가 틀립니다). '재고입고관리' 시트가 있는 최신 엑셀을 저장한 뒤 다시 올려 주세요."
+            f"(입고 예정분 없음 → 결과가 틀립니다). '{RAW_SHEET}' 시트가 있는 최신 엑셀을 저장한 뒤 다시 올려 주세요."
         )
     else:
         st.success(f"'{RAW_SHEET}' 시트에서 원재료 현재고·입고예정을 읽었습니다.")
@@ -1306,6 +1443,10 @@ with tab_raw:
         if len(P["included"]):
             st.caption("✔️ 현재고 날짜 이전 입고분은 현재고에 이미 들어 있다고 보고 뺐습니다: "
                        + ", ".join(f"{d:%m/%d} {q:,.0f}톤" for d, q in zip(P["included"]["날짜"], P["included"]["수량(톤)"])))
+        if len(P["delayed"]):
+            st.warning("⚠ 입고 지연: " + ", ".join(f"{d:%m/%d} 예정 {q:,.0f}톤" for d, q in
+                                                  zip(P["delayed"]["날짜"], P["delayed"]["수량(톤)"]))
+                       + " — 아직 입고완료가 아니라 오늘 들어온다고 보고 계산합니다. 들어왔으면 구분을 '입고완료'로, 늦어지면 날짜를 고쳐 주세요.")
         if P["start"] < base_ts - pd.Timedelta(days=3):
             st.caption(f"⚠️ 현재고 기준일({P['start']:%m/%d})이 기준일보다 오래됐습니다. 최신 재고로 바꿔 주세요.")
 
@@ -1406,9 +1547,9 @@ def plan_status(P):
 
 with tab_tofu:
     st.subheader("두부모래 발주 시뮬레이터")
-    st.caption("입고가 끝나면 현재고 수량과 날짜만 바꾸면 됩니다. 현재고 날짜 이전 입고예정은 자동으로 빠집니다.")
+    st.caption("입고되면 그 줄의 구분을 '입고완료'로 바꾸고 현재고 수량·날짜를 고치세요. 발주하면 구분 '발주완료', 날짜는 발주일로 한 줄 추가하면 됩니다 (입고일 = 발주일 + 리드타임).")
     if tofu_xl is None:
-        st.error("⚠️ 엑셀에 '재고입고관리' 시트가 없어 요약 시트 현재고만 쓰고 있습니다 (입고예정 없음 → 결과가 틀립니다).")
+        st.error(f"⚠️ 엑셀에 '{RAW_SHEET}' 시트가 없어 요약 시트 현재고만 쓰고 있습니다 (입고예정 없음 → 결과가 틀립니다).")
     tofu_skus = []
     if stock is not None:
         tofu_skus = [(int(r["sku id"]), r["품명"]) for _, r in stock[stock["유형"] == "두부"].iterrows()]
@@ -1438,19 +1579,13 @@ with tab_tofu:
             hit = stock.loc[stock["sku id"] == sku, "현재고"]
             vf = float(hit.iloc[0]) if len(hit) else 0.0
         inb = rows[(rows["구분"] == "입고예정") & ~rows["비고"].astype(str).str.contains("완료", na=False)]
-        undated = int(inb["날짜"].isna().sum())
-        dated = inb[inb["날짜"].notna()]
-        included = dated[dated["날짜"].dt.normalize() <= start]  # 현재고 날짜 이전 입고분은 이미 현재고에 포함
-        dated = dated[dated["날짜"].dt.normalize() > start]
-        arrivals = {}
-        for d, q in zip(dated["날짜"], dated["수량(박스)"]):
-            d = d.normalize()
-            arrivals[d] = arrivals.get(d, 0) + float(q)
+        arrivals, included, delayed, undated_df = split_inbound(inb, start, tofu_lead, "수량(박스)")
+        undated = int(len(undated_df))
         so = out[(out["sku id"] == sku) & (out["날짜"] >= t_start) & (out["날짜"] <= end)]["출고량"].sum()
         daily = float(so) / tofu_window
         P = plan_stock(wh + vf, start, arrivals, daily, tofu_lead, tofu_safety, int(tofu_unit))
         P.update(sku=sku, name=name, flavor=fl, wh=wh, vf=vf, arrivals=arrivals, start=start, undated=undated,
-                 included=included)
+                 included=included, delayed=delayed)
         plans[sku] = P
         nxt = P["planned"][0] if P["planned"] else None
         total = wh + vf
@@ -1460,7 +1595,8 @@ with tab_tofu:
             "재고 일수": (total / daily) if daily > 0 else np.nan,
             "입고 포함 일수": ((total + sum(arrivals.values())) / daily) if daily > 0 else np.nan,
             "소진 예상일": P["runout"], "다음 발주일": nxt["발주일"] if nxt else pd.NaT,
-            "권장 수량": nxt["수량"] if nxt else np.nan, "sku": sku,
+            "권장 수량": nxt["수량"] if nxt else np.nan,
+            "지연 입고": f"⚠ {len(delayed)}건" if len(delayed) else "", "sku": sku,
         })
 
     sdf = pd.DataFrame(summary).sort_values("다음 발주일", na_position="last").reset_index(drop=True)
@@ -1502,6 +1638,12 @@ with tab_tofu:
         if len(P["included"]):
             st.caption("✔️ 현재고 날짜 이전 입고분은 현재고에 이미 들어 있다고 보고 뺐습니다: "
                        + ", ".join(f"{d:%m/%d} {q:,.0f}박스" for d, q in zip(P["included"]["날짜"], P["included"]["수량(박스)"])))
+        if len(P["delayed"]):
+            st.warning("⚠ 입고 지연: " + ", ".join(f"{d:%m/%d} 예정 {q:,.0f}박스" for d, q in
+                                                  zip(P["delayed"]["날짜"], P["delayed"]["수량(박스)"]))
+                       + " — 아직 입고완료가 아니라 오늘 들어온다고 보고 계산합니다. 들어왔으면 구분을 '입고완료'로, 늦어지면 날짜를 고쳐 주세요.")
+        if P["wh"] < 0:
+            st.warning(f"평택 현재고가 {P['wh']:,.0f}박스(마이너스)입니다. 입고 반영이 빠졌는지 확인해 주세요.")
         nxt = P["planned"][0] if P["planned"] else None
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric(f"평택 재고 ({P['start']:%m/%d})", f"{P['wh']:,.0f}")
@@ -1558,6 +1700,8 @@ with tab_tofu:
                   delta_color="off")
     else:
         guess = hist_dates.index[-1] + pd.Timedelta(days=round(cycle.mean())) if len(cycle) else None
+        while guess is not None and guess < base_ts and cycle.mean() > 0:
+            guess += pd.Timedelta(days=round(cycle.mean()))
         c3.metric("다음 직송 예정", "시트에 없음", f"주기로 보면 {guess:%m/%d} 무렵" if guess is not None else None,
                   delta_color="off")
         c4.metric("예상 매출", "-")
