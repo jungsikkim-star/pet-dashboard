@@ -2226,14 +2226,25 @@ with tab_report:
                          hide_index=True, use_container_width=True, height=min(36 * (len(cs) + 1), 720))
             st.caption("출고 가능일수 10일 이하 빨강, 14일 이하 노랑")
 
-    st.markdown("**3) 실 잉여 보유 재고** · 빨간 숫자 = 부족(마이너스)")
+    st.markdown(f"**3) 실 잉여 보유 재고** · {base_ts:%m/%d}부터 10일 · 빨간 숫자 = 부족(마이너스)")
     act = report_xl.get("actual")
     if act is not None and len(act):
         datecols = [c for c in act.columns if c not in ("구분", "품명", "유형")]
-        filled = [c for c in datecols if act[c].notna().any()]
+        # 기준일 포함 10일치만 (예: 12/2 ~ 12/11)
+        win_end = base_ts + pd.Timedelta(days=9)
+
+        def col_date(c):
+            mo, dd = map(int, c.split("/"))
+            yy = base_ts.year + (1 if mo < base_ts.month - 6 else 0) - (1 if mo > base_ts.month + 6 else 0)
+            try:
+                return pd.Timestamp(yy, mo, dd)
+            except ValueError:
+                return None
+        filled = [c for c in datecols if col_date(c) is not None and base_ts <= col_date(c) <= win_end]
         show = act[["품명", "유형"] + filled].copy()
-        show = show[show[filled].notna().any(axis=1)] if filled else show
-        rep("df", "3) 실 잉여 보유 재고 (빨강 = 부족)", show, {"neg_red": True})
+        if filled and show[filled].notna().any(axis=1).any():
+            show = show[show[filled].notna().any(axis=1)]
+        rep("df", f"3) 실 잉여 보유 재고 · {base_ts:%m/%d}~{win_end:%m/%d} (빨강 = 부족)", show, {"neg_red": True})
         st.dataframe(show.style.format({c: "{:,.0f}" for c in filled}, na_rep="").map(red_neg, subset=filled),
                      hide_index=True, use_container_width=True, height=min(36 * (len(show) + 1), 760))
     else:
