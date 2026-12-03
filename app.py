@@ -1948,11 +1948,19 @@ with tab_report:
     st.markdown(CSS + REP_CSS, unsafe_allow_html=True)
     y, m = cur_p.year, cur_p.month
 
+    asof = st.toggle(
+        f"보고일 기준으로 보기 — {base_date:%m/%d} 보고 = {(base_ts - pd.Timedelta(days=1)):%m/%d}까지 들어온 수주만", value=True,
+        key="rep_asof",
+        help="켜면 발주일이 기준일 이전인 수주만 씁니다. 아침 메일 보고와 같은 숫자가 나옵니다. "
+             "끄면 엑셀에 들어 있는 모든 수주(기준일 이후 발주분 포함)를 씁니다.")
+    if asof:
+        rb = rb[~(rb["발주일"] >= base_ts)]  # 발주일이 비어 있는 예전 데이터는 그대로 둠
+
     # ── 1. 금일 실적 요약
     st.markdown('<div class="sec">1. 금일 실적 요약</div>', unsafe_allow_html=True)
     pdf_slot = st.container()
     rep("h", "1. 금일 실적 요약")
-    po = rb[rb["발주일"].notna() & (rb["발주일"] <= base_ts)]
+    po = rb[rb["발주일"].notna() & (rb["발주일"] <= base_ts)]  # asof면 이미 기준일 전날까지로 걸러져 있음
     po_dates = sorted(po["발주일"].dt.normalize().unique(), reverse=True)[:10]
     last_po = None
     if po_dates:
@@ -2457,6 +2465,7 @@ def build_report_pdf(items, title):
 
 with pdf_slot:
     sig = (getattr(up, "name", ""), str(base_date), str(st.session_state.get("rep_po_date")),
+           str(st.session_state.get("rep_asof")),
            str(st.session_state.get("rep_week_month")))
     b1, b2, _ = st.columns([1, 1, 4])
     if b1.button("📄 PDF 만들기", key="mk_pdf", help="지금 화면의 일일 보고(1~5번)를 PDF로 만듭니다."):
